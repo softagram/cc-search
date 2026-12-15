@@ -31,6 +31,11 @@ struct Cli {
     #[arg(short = 'p', long)]
     project: Option<String>,
 
+    /// Only show sessions whose working directory is DIR or below it
+    /// (e.g. `--dir .` for the current directory)
+    #[arg(short = 'd', long, value_name = "DIR")]
+    dir: Option<PathBuf>,
+
     /// Include agent/subagent sessions
     #[arg(long)]
     include_agents: bool,
@@ -1132,6 +1137,97 @@ fn truncate_clean(s: &str, max_chars: usize) -> String {
 
 // --- Main ---
 
+// --- --dir filtering ---
+
+/// Turn a `--dir` argument into the absolute path Claude Code would have
+/// recorded as `cwd`. Canonicalized when it exists, so `.`, `..` and symlinks
+/// such as macOS `/tmp` -> `/private/tmp` resolve the way the session saw
+/// them; otherwise made absolute lexically, so a deleted worktree can still
+/// be searched for.
+fn resolve_dir(arg: &Path, current_dir: &Path) -> PathBuf {
+    if let Ok(p) = std::fs::canonicalize(arg) {
+        return p;
+    }
+    let joined = if arg.is_absolute() {
+        arg.to_path_buf()
+    } else {
+        current_dir.join(arg)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Claude Code names a project directory after the launch cwd with every
+/// character that is not ASCII alphanumeric replaced by `-`
+/// (`/Users/jane/.claude` -> `-Users-jane--claude`).
+fn encode_project_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Could this project directory hold sessions started in `encoded_dir` or
+/// below it? The encoding is lossy (`/a/b-c` and `/a/b/c` both encode to
+/// `-a-b-c`), so this only narrows the candidates; `path_is_within` on the
+/// recorded cwd decides.
+fn project_may_hold_dir(project_name: &str, encoded_dir: &str) -> bool {
+    project_name == encoded_dir
+        || project_name
+            .strip_prefix(encoded_dir)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Is `cwd` the directory `dir` or somewhere below it? Compared by path
+/// component, so `/code/app` does not contain `/code/app-old`.
+fn path_is_within(cwd: &str, dir: &Path) -> bool {
+    Path::new(cwd).starts_with(dir)
+}
+
+/// The first `cwd` recorded in a session file - where the session was
+/// started. It appears within the first few entries, so this stops early
+/// instead of parsing the whole transcript.
+fn read_session_cwd(file: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(std::fs::File::open(file).ok()?);
+    for line in reader.lines().take(200) {
+        let line = line.ok()?;
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+            && let Some(c) = v.get("cwd").and_then(|c| c.as_str())
+        {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+/// Does this session file belong under `dir`? Judged by its recorded cwd;
+/// a file with none (a summary-only stub) falls back to its project
+/// directory's name matching `dir` exactly.
+fn session_in_dir(file: &Path, projects_dir: &Path, dir: &Path, encoded_dir: &str) -> bool {
+    match read_session_cwd(file) {
+        Some(cwd) => path_is_within(&cwd, dir),
+        None => file
+            .strip_prefix(projects_dir)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            .is_some_and(|c| c.as_os_str().to_string_lossy() == encoded_dir),
+    }
+}
+
+
 fn main() {
     let cli = Cli::parse();
 
@@ -1163,16 +1259,29 @@ fn main() {
         },
     };
 
-    // Filter by project if specified
-    let search_dirs: Vec<PathBuf> = if let Some(ref proj_filter) = cli.project {
+    // --dir: the directory the sessions must have been started in (or below).
+    let dir_filter: Option<(PathBuf, String)> = cli.dir.as_deref().map(|arg| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let dir = resolve_dir(arg, &cwd);
+        let encoded = encode_project_dir(&dir);
+        (dir, encoded)
+    });
+
+    // Filter by project and/or directory if specified
+    let search_dirs: Vec<PathBuf> = if cli.project.is_some() || dir_filter.is_some() {
         match std::fs::read_dir(&projects_dir) {
             Ok(entries) => entries
                 .flatten()
                 .filter(|e| e.path().is_dir())
                 .filter(|e| {
                     let name = e.file_name().to_string_lossy().to_string();
-                    let pretty = pretty_project(&name);
-                    pretty.contains(proj_filter.as_str()) || name.contains(proj_filter.as_str())
+                    let project_ok = cli.project.as_deref().is_none_or(|p| {
+                        pretty_project(&name).contains(p) || name.contains(p)
+                    });
+                    let dir_ok = dir_filter
+                        .as_ref()
+                        .is_none_or(|(_, enc)| project_may_hold_dir(&name, enc));
+                    project_ok && dir_ok
                 })
                 .map(|e| e.path())
                 .collect(),
@@ -1183,10 +1292,17 @@ fn main() {
     };
 
     if search_dirs.is_empty() {
+        let mut what = Vec::new();
+        if let Some(p) = cli.project.as_deref() {
+            what.push(format!("matching '{p}'"));
+        }
+        if let Some((dir, _)) = &dir_filter {
+            what.push(format!("under {}", dir.display()));
+        }
         eprintln!(
-            "{}: No projects matching '{}'",
+            "{}: No projects {}",
             "error".red().bold(),
-            cli.project.as_deref().unwrap_or("")
+            what.join(" and ")
         );
         std::process::exit(1);
     }
@@ -1210,6 +1326,12 @@ fn main() {
             let fname = f.file_name().unwrap_or_default().to_string_lossy();
             !fname.starts_with("agent-")
         });
+    }
+
+    // A project directory name only narrows the candidates for --dir; the
+    // cwd recorded in each session decides.
+    if let Some((dir, encoded)) = &dir_filter {
+        all_matches.retain(|f| session_in_dir(f, &projects_dir, dir, encoded));
     }
 
     let candidate_count = all_matches.len();
@@ -1778,5 +1900,108 @@ mod tests {
     fn tier_ordering_is_noise_lt_tool_lt_prose() {
         assert!(Tier::Noise < Tier::Tool);
         assert!(Tier::Tool < Tier::Prose);
+    }
+
+    // --- --dir filtering ---
+
+    #[test]
+    fn encodes_dir_like_claude_code() {
+        assert_eq!(
+            encode_project_dir(Path::new("/Users/jane/.claude")),
+            "-Users-jane--claude"
+        );
+        assert_eq!(
+            encode_project_dir(Path::new("/Users/jane/code/my_app.v2")),
+            "-Users-jane-code-my-app-v2"
+        );
+    }
+
+    #[test]
+    fn project_candidates_are_the_dir_and_its_subdirs() {
+        let enc = "-Users-jane-code-app";
+        assert!(project_may_hold_dir("-Users-jane-code-app", enc));
+        assert!(project_may_hold_dir("-Users-jane-code-app-src", enc));
+        // Lossy: also "app-old" - path_is_within rejects it later.
+        assert!(project_may_hold_dir("-Users-jane-code-app-old", enc));
+        assert!(!project_may_hold_dir("-Users-jane-code-appx", enc));
+        assert!(!project_may_hold_dir("-Users-jane-code", enc));
+    }
+
+    #[test]
+    fn within_compares_whole_path_components() {
+        let dir = Path::new("/Users/jane/code/app");
+        assert!(path_is_within("/Users/jane/code/app", dir));
+        assert!(path_is_within("/Users/jane/code/app/src", dir));
+        assert!(!path_is_within("/Users/jane/code/app-old", dir));
+        assert!(!path_is_within("/Users/jane/code", dir));
+    }
+
+    #[test]
+    fn resolve_dir_makes_missing_paths_absolute_lexically() {
+        let cwd = Path::new("/nonexistent-root/work");
+        assert_eq!(
+            resolve_dir(Path::new("../gone/./x"), cwd),
+            PathBuf::from("/nonexistent-root/gone/x")
+        );
+        assert_eq!(
+            resolve_dir(Path::new("/nonexistent-root/abs"), cwd),
+            PathBuf::from("/nonexistent-root/abs")
+        );
+    }
+
+    #[test]
+    fn resolve_dir_canonicalizes_existing_paths() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(
+            resolve_dir(Path::new("."), Path::new("/ignored")),
+            std::fs::canonicalize(&here).unwrap()
+        );
+    }
+
+    fn write_session(dir: &Path, project: &str, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(project);
+        std::fs::create_dir_all(&p).unwrap();
+        let f = p.join(name);
+        std::fs::write(&f, body).unwrap();
+        f
+    }
+
+    #[test]
+    fn session_in_dir_uses_recorded_cwd_then_project_name() {
+        let root = std::env::temp_dir().join(format!("cc-search-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = Path::new("/w/app");
+        let enc = encode_project_dir(dir);
+
+        // Encodes like /w/app but was really started in /w/app-old.
+        let lookalike = write_session(
+            &root,
+            "-w-app-old",
+            "a.jsonl",
+            "{\"type\":\"summary\"}\n{\"type\":\"user\",\"cwd\":\"/w/app-old\"}\n",
+        );
+        let sub = write_session(
+            &root,
+            "-w-app-src",
+            "b.jsonl",
+            "{\"type\":\"user\",\"cwd\":\"/w/app/src\"}\n",
+        );
+        let stub = write_session(&root, &enc, "c.jsonl", "{\"type\":\"summary\"}\n");
+        let other_stub = write_session(&root, "-w-app-src", "d.jsonl", "{\"type\":\"summary\"}\n");
+
+        assert!(!session_in_dir(&lookalike, &root, dir, &enc));
+        assert!(session_in_dir(&sub, &root, dir, &enc));
+        assert!(session_in_dir(&stub, &root, dir, &enc));
+        assert!(!session_in_dir(&other_stub, &root, dir, &enc));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dir_flag_parses() {
+        let cli = Cli::try_parse_from(["cc-search", "x", "--dir", "."]).unwrap();
+        assert_eq!(cli.dir.as_deref(), Some(Path::new(".")));
+        let cli = Cli::try_parse_from(["cc-search", "x", "-d", "/a"]).unwrap();
+        assert_eq!(cli.dir.as_deref(), Some(Path::new("/a")));
     }
 }
