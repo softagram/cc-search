@@ -25,6 +25,9 @@ cc-search "intercom" "article"
 # Restrict to a project
 cc-search "pricing" -p myproject
 
+# Only sessions started in the current directory (or below it)
+cc-search "pricing" --dir .
+
 # Show more results with more context lines
 cc-search "bug" -n 50 -c 5
 ```
@@ -71,6 +74,7 @@ cc-search [OPTIONS] <TERMS>...
 | `-n`, `--max-results` | 20 | Maximum number of sessions to display. |
 | `-c`, `--context-lines` | 3 | Number of matching message excerpts to show per session. |
 | `-p`, `--project` | all | Filter to sessions from a specific project (substring match on project directory name). |
+| `-d`, `--dir` | all | Only sessions started in this directory or below it, e.g. `--dir .`. Judged by the session's recorded `cwd`; combines with `-p`. |
 | `--include-agents` | off | Include subagent/agent sessions (excluded by default). |
 | `--sort` | `hits` | Result ordering: `hits` (most matches first) or `recency` (most recent match first). |
 | `--since` | all time | Only count matches newer than this — a duration (`30m`, `2h`, `7d`, `1h30m`), an RFC3339 timestamp, a date (`2026-10-04`) or Unix seconds. |
@@ -150,6 +154,9 @@ flag that would reveal them are reported on stderr.
 ```bash
 # Find sessions mentioning "migration" in the odoo project
 cc-search "migration" -p odoo
+
+# Same, but only for sessions run in this checkout or its subdirectories
+cc-search "migration" --dir .
 
 # Case-sensitive search for an exact function name
 cc-search -s "computePriceUnit"
